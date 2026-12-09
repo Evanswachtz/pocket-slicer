@@ -1,1 +1,42 @@
-# pocket-slicer
+# Pocket Slicer
+
+A simplified, mobile-first take on [3D Slicer](https://www.slicer.org/): open a CT/CBCT/MR scan on your phone, look through it, measure, segment and export a 3D-printable mesh. Everything runs in the browser; files never leave the device.
+
+Layout, theme, motion and the Surface Duo layouts (bottom bar, portrait pill, folded/landscape rail, desktop sidebar, hold-and-slide tab scrubbing, fold/unfold animation) come from [My Bimax](https://github.com/Evanswachtz/my-bimax).
+
+Open the GitHub Pages link in Safari → Share → **Add to Home Screen** for a full-screen app with its own icon.
+
+## What it does
+
+| Tab | Tools |
+|---|---|
+| **View** | Axial / coronal / sagittal / 3D / grid views, window presets (bone, soft tissue, brain, lung), level & width, slice slider, 3D cut-away |
+| **Measure** | One-finger mode: navigate, brightness drag, distance, angle, pan; pinch to zoom |
+| **Segment** | HU threshold, keep largest connected piece, paint / erase brush, undo, live volume in mL |
+| **Export** | Surface-nets mesh with Taubin smoothing → binary STL in millimetres |
+
+**Opens:** uncompressed DICOM (a zipped series folder, or single/multi-frame `.dcm`), NIfTI (`.nii`, `.nii.gz`), plus a built-in synthetic test phantom.
+
+**Not yet:** compressed DICOM (JPEG / JPEG 2000), registration, AI segmentation, multiple segments.
+
+Not a medical device. For viewing and learning only.
+
+## Build
+
+```bash
+npm install
+npm run build   # tailwind + esbuild, then inline into dist/index.html
+```
+
+`dist/` is the ready-to-host app (`index.html`, `version.json`, `manifest.json`, icons). Each build bumps the version so an installed copy reloads itself.
+
+## Code map
+
+| Path | What it is |
+|---|---|
+| `src/App.jsx` | Shell from My Bimax (theme, motion, `calcMode()`, Duo segments, tab bars, menu, sheet) + the four tool tabs and the NiiVue viewer |
+| `src/engine.js` | DICOM → NIfTI, test phantom, largest-component filter, surface-nets mesher, STL writer |
+| `scripts/template.html` | Page shell with home-screen meta and the auto-updater |
+| `scripts/inline.py` | Inlines the built CSS/JS into `dist/index.html`, bumps the version, copies `public/` |
+
+Built on [NiiVue](https://github.com/niivue/niivue) (WebGL2 volume rendering), [dicom-parser](https://github.com/cornerstonejs/dicomParser) and [JSZip](https://stuk.github.io/jszip/).
