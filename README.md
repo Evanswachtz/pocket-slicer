@@ -17,6 +17,8 @@ Open the GitHub Pages link in Safari → Share → **Add to Home Screen** for a 
 
 **Opens:** uncompressed DICOM (a zipped series folder, or single/multi-frame `.dcm`), NIfTI (`.nii`, `.nii.gz`), plus a built-in synthetic test phantom.
 
+**Big scans:** files are read slice by slice (zip entries one at a time, NIfTI streamed, gzip included), and anything over the memory budget is averaged down 2×/3× per axis: ~32 M voxels on phones, 64 M on tablets, 192 M on desktop. The header shows "2× smaller" when that happened.
+
 **Not yet:** compressed DICOM (JPEG / JPEG 2000), registration, AI segmentation, multiple segments.
 
 Not a medical device. For viewing and learning only.

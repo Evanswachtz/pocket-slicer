@@ -5,21 +5,25 @@
    ============================================================ */
 import dicomParser from "dicom-parser";
 import JSZip from "jszip";
+import { ZipReader, BlobReader, Uint8ArrayWriter, configure } from "@zip.js/zip.js";
+
+configure({ useWebWorkers: false });
 
 export { JSZip };
 
-/* ---------- NIfTI-1 writer (int16, sform) ---------- */
+/* ---------- NIfTI-1 writer (int16 or float32, sform) ---------- */
 export function makeNifti(data, dims, pix, srow) {
   const buf = new ArrayBuffer(352 + data.byteLength), dv = new DataView(buf);
   dv.setInt32(0, 348, true);
   [3, dims[0], dims[1], dims[2], 1, 1, 1, 1].forEach((v, i) => dv.setInt16(40 + 2 * i, v, true));
-  dv.setInt16(70, 4, true); dv.setInt16(72, 16, true);
+  const f32 = data instanceof Float32Array;
+  dv.setInt16(70, f32 ? 16 : 4, true); dv.setInt16(72, f32 ? 32 : 16, true);
   [1, pix[0], pix[1], pix[2], 1, 1, 1, 1].forEach((v, i) => dv.setFloat32(76 + 4 * i, v, true));
   dv.setFloat32(108, 352, true); dv.setFloat32(112, 1, true); dv.setFloat32(116, 0, true);
   dv.setUint8(123, 10); dv.setInt16(252, 0, true); dv.setInt16(254, 1, true);
   srow.forEach((row, r) => row.forEach((v, c) => dv.setFloat32(280 + 16 * r + 4 * c, v, true)));
   [0x6e, 0x2b, 0x31, 0].forEach((b, i) => dv.setUint8(344 + i, b));
-  new Int16Array(buf, 352).set(data);
+  new (f32 ? Float32Array : Int16Array)(buf, 352).set(data);
   return buf;
 }
 
@@ -54,110 +58,193 @@ export function phantom() {
   return new File([makeNifti(d, [X, Y, Z], [1, 1, 1], [[1, 0, 0, -84], [0, 1, 0, -84], [0, 0, 1, -75]])], "phantom.nii");
 }
 
-/* ---------- DICOM → NIfTI ---------- */
-const TS_OK = ["1.2.840.10008.1.2", "1.2.840.10008.1.2.1", "1.2.840.10008.1.2.2"];
+/* ---------- Memory budget ----------
+   iOS kills a tab at roughly 1.5 GB. NiiVue keeps the volume on the CPU and the GPU plus a
+   4-byte gradient texture for 3D, so we cap the voxel count and downsample bigger scans. */
+export function voxelBudget() {
+  if (typeof navigator === "undefined") return 192e6;
+  const touch = navigator.maxTouchPoints > 0, small = Math.min(screen.width, screen.height) < 1100;
+  return touch && small ? 32e6 : touch ? 64e6 : 192e6;
+}
+const tick = () => new Promise((r) => setTimeout(r, 0));
+const factorFor = (n, budget) => (n > budget ? Math.ceil(Math.cbrt(n / budget) - 1e-9) : 1);
+
+/* A source reads byte ranges without loading the whole file when it can. */
+function fileSource(f) {
+  return { name: f.name, size: f.size, read: (a, b) => f.slice(a, b).arrayBuffer(), all: () => f.arrayBuffer(), drop() {} };
+}
+function zipSource(e) {
+  let cache = null;
+  const all = async () => { const u = await e.getData(new Uint8ArrayWriter()); return u.byteOffset === 0 && u.byteLength === u.buffer.byteLength ? u.buffer : u.slice().buffer; };
+  return { name: e.filename, size: e.uncompressedSize, all, read: async (a, b) => { if (!cache) cache = await all(); return cache.slice(a, b); }, drop() { cache = null; } };
+}
+
+/* ---------- DICOM: header pass, then slice-by-slice pixel pass ---------- */
+const TS_OK = ["1.2.840.10008.1.2", "1.2.840.10008.1.2.1"];
 const nums = (ds, tag) => { const s = ds && ds.string(tag); return s ? s.split("\\").map(Number) : null; };
 const seqDs = (ds, seq, sub, idx) => {
   try { const it = ds.elements[seq].items[idx || 0].dataSet; return sub ? it.elements[sub].items[0].dataSet : it; }
   catch { return null; }
 };
-function parseDicom(buf) {
-  let ds;
-  try { ds = dicomParser.parseDicom(new Uint8Array(buf)); } catch { return null; }
-  if (!ds.elements.x7fe00010) return null;
-  const ts = (ds.string("x00020010") || "1.2.840.10008.1.2.1").trim();
-  if (!TS_OK.includes(ts)) return { compressed: true };
-  return ds;
+async function dicomHeader(src) {
+  let len = src.size <= 16e6 ? src.size : 4e6;
+  for (;;) {
+    const buf = len >= src.size ? await src.all() : await src.read(0, len);
+    let ds;
+    try { ds = dicomParser.parseDicom(new Uint8Array(buf), { untilTag: "x7fe00010" }); }
+    catch (e) { if (len >= src.size || /DICM/.test(String(e))) return null; len = Math.min(src.size, len * 4); continue; }
+    const px = ds.elements.x7fe00010;
+    if (!px) return null;
+    const ts = (ds.string("x00020010") || "1.2.840.10008.1.2.1").trim();
+    if (!TS_OK.includes(ts)) return { compressed: true };
+    const sg = seqDs(ds, "x52009229"), rs = seqDs(sg, "x00289145"), pm = seqDs(sg, "x00289110");
+    const frames = parseInt(ds.string("x00280008") || "1", 10) || 1;
+    const ipps = [];
+    for (let f = 0; f < frames; f++) ipps.push(frames > 1 ? nums(seqDs(ds, "x52009230", "x00209113", f), "x00200032") : nums(ds, "x00200032"));
+    return {
+      src, frames, ipps, pxOff: px.dataOffset,
+      uid: ds.string("x0020000e") || "one",
+      rows: ds.uint16("x00280010"), cols: ds.uint16("x00280011"),
+      bits: ds.uint16("x00280100") || 16, signed: ds.uint16("x00280103") === 1,
+      slope: parseFloat(ds.string("x00281053") || rs?.string("x00281053") || "1") || 1,
+      inter: parseFloat(ds.string("x00281052") || rs?.string("x00281052") || "0") || 0,
+      iop: nums(ds, "x00200037") || nums(seqDs(sg, "x00209116"), "x00200037"),
+      ps: nums(ds, "x00280030") || nums(pm, "x00280030"),
+      thk: parseFloat(ds.string("x00180088") || ds.string("x00180050") || pm?.string("x00180050") || "0") || 0,
+      inst: parseInt(ds.string("x00200013") || "0", 10) || 0,
+      label: (ds.string("x0008103e") || ds.string("x00080060") || "DICOM series").trim(),
+    };
+  }
 }
-function pixels(ds, frame, n) {
-  const el = ds.elements.x7fe00010, bits = ds.uint16("x00280100") || 16, signed = ds.uint16("x00280103") === 1;
-  const bytes = bits / 8, off = ds.byteArray.byteOffset + el.dataOffset + frame * n * bytes;
-  const raw = ds.byteArray.buffer.slice(off, off + n * bytes);
-  return bits === 8 ? new Uint8Array(raw) : signed ? new Int16Array(raw) : new Uint16Array(raw);
-}
-function dicomToNifti(dsList) {
-  const sh = dsList[0], sharedG = seqDs(sh, "x52009229");
-  const iop = nums(sh, "x00200037") || nums(seqDs(sharedG, "x00209116"), "x00200037") || [1, 0, 0, 0, 1, 0];
-  const ps = nums(sh, "x00280030") || nums(seqDs(sharedG, "x00289110"), "x00280030") || [1, 1];
+async function dicomVolume(metas, budget, progress) {
+  const m0 = metas[0], rows = m0.rows, cols = m0.cols, np = rows * cols;
+  const iop = m0.iop || [1, 0, 0, 0, 1, 0], ps = m0.ps || [1, 1];
   const r = iop.slice(0, 3), c = iop.slice(3, 6);
   const n = [r[1] * c[2] - r[2] * c[1], r[2] * c[0] - r[0] * c[2], r[0] * c[1] - r[1] * c[0]];
-  const rows = sh.uint16("x00280010"), cols = sh.uint16("x00280011"), np = rows * cols;
-  const slices = [];
-  for (const ds of dsList) {
-    if (ds.uint16("x00280010") !== rows || ds.uint16("x00280011") !== cols) continue;
-    const frames = parseInt(ds.string("x00280008") || "1", 10) || 1;
-    const rs = seqDs(sharedG, "x00289145");
-    const slope = parseFloat(ds.string("x00281053") || rs?.string("x00281053") || "1") || 1;
-    const inter = parseFloat(ds.string("x00281052") || rs?.string("x00281052") || "0") || 0;
-    for (let f = 0; f < frames; f++) {
-      let ipp = frames > 1 ? nums(seqDs(ds, "x52009230", "x00209113", f), "x00200032") : nums(ds, "x00200032");
-      if (!ipp) {
-        const dz = parseFloat(ds.string("x00180088") || ds.string("x00180050") || seqDs(sharedG, "x00289110")?.string("x00180050") || "1") || 1;
-        const k = frames > 1 ? f : parseInt(ds.string("x00200013") || "0", 10);
-        ipp = [n[0] * k * dz, n[1] * k * dz, n[2] * k * dz];
-      }
-      slices.push({ ds, f, slope, inter, ipp, d: ipp[0] * n[0] + ipp[1] * n[1] + ipp[2] * n[2] });
+  const sl = [];
+  for (const m of metas) {
+    if (m.rows !== rows || m.cols !== cols) continue;
+    for (let f = 0; f < m.frames; f++) {
+      let ipp = m.ipps[f];
+      if (!ipp) { const k = (m.frames > 1 ? f : m.inst) * (m.thk || 1); ipp = [n[0] * k, n[1] * k, n[2] * k]; }
+      sl.push({ m, f, ipp, d: ipp[0] * n[0] + ipp[1] * n[1] + ipp[2] * n[2] });
     }
   }
-  slices.sort((a, b) => a.d - b.d);
-  const Z = slices.length;
-  let dz = Z > 1 ? Math.abs(slices[1].d - slices[0].d) : 1;
+  sl.sort((a, b) => a.d - b.d);
+  const Z = sl.length;
+  let dz = Z > 1 ? Math.abs(sl[1].d - sl[0].d) : m0.thk || 1;
   if (!(dz > 1e-4)) dz = 1;
-  const vol = new Int16Array(np * Z);
-  slices.forEach((s, k) => {
-    const p = pixels(s.ds, s.f, np);
-    for (let i = 0; i < np; i++) {
-      const v = Math.round(p[i] * s.slope + s.inter);
-      vol[k * np + i] = v < -32768 ? -32768 : v > 32767 ? 32767 : v;
+  const F = factorFor(np * Z, budget);
+  const ox = Math.ceil(cols / F), oy = Math.ceil(rows / F), oz = Math.ceil(Z / F), op = ox * oy;
+  const vol = new Int16Array(op * oz), acc = new Float32Array(op), cnt = new Uint16Array(op);
+  const xi = new Int32Array(cols); for (let i = 0; i < cols; i++) xi[i] = (i / F) | 0;
+  let cur = 0, lastSrc = null;
+  const flush = (kz) => { for (let i = 0; i < op; i++) { const v = cnt[i] ? Math.round(acc[i] / cnt[i]) : 0; vol[kz * op + i] = v < -32768 ? -32768 : v > 32767 ? 32767 : v; } acc.fill(0); cnt.fill(0); };
+  for (let k = 0; k < Z; k++) {
+    const { m, f } = sl[k], kz = (k / F) | 0;
+    if (kz !== cur) { flush(cur); cur = kz; }
+    if (lastSrc && lastSrc !== m.src) lastSrc.drop();
+    lastSrc = m.src;
+    const bytes = m.bits / 8, off = m.pxOff + f * np * bytes;
+    const raw = await m.src.read(off, off + np * bytes);
+    const p = m.bits === 8 ? new Uint8Array(raw) : m.signed ? new Int16Array(raw) : new Uint16Array(raw);
+    for (let j = 0; j < rows; j++) {
+      const row = ((j / F) | 0) * ox, base = j * cols;
+      for (let i = 0; i < cols; i++) { const o = row + xi[i]; acc[o] += p[base + i] * m.slope + m.inter; cnt[o]++; }
     }
-  });
-  const dx = ps[1], dy = ps[0], o = slices[0].ipp;
-  const lps = [
-    [r[0] * dx, c[0] * dy, n[0] * dz, o[0]],
-    [r[1] * dx, c[1] * dy, n[1] * dz, o[1]],
-    [r[2] * dx, c[2] * dy, n[2] * dz, o[2]],
-  ];
+    if (k % 16 === 15) { progress(`Reading slice ${k + 1} / ${Z}${F > 1 ? ` · ${F}× smaller` : ""}`); await tick(); }
+  }
+  flush(cur); lastSrc && lastSrc.drop();
+  const dx = ps[1] * F, dy = ps[0] * F, dZ = dz * F, o = sl[0].ipp, h = (F - 1) / 2;
+  const col = [[r[0] * dx, c[0] * dy, n[0] * dZ], [r[1] * dx, c[1] * dy, n[1] * dZ], [r[2] * dx, c[2] * dy, n[2] * dZ]];
+  const orig = [0, 1, 2].map((a) => o[a] + h * (r[a] * ps[1] + c[a] * ps[0] + n[a] * dz));
+  const lps = col.map((row, a) => [...row, orig[a]]);
   const srow = [lps[0].map((v) => -v), lps[1].map((v) => -v), lps[2]]; // LPS → RAS
-  return new File([makeNifti(vol, [cols, rows, Z], [dx, dy, dz], srow)], "dicom-series.nii");
+  return { file: new File([makeNifti(vol, [ox, oy, oz], [dx, dy, dZ], srow)], "dicom-series.nii"), factor: F, full: [cols, rows, Z] };
 }
 
-const tick = () => new Promise((r) => setTimeout(r, 30));
+/* ---------- NIfTI: stream it (gzip too) and downsample when it is over budget ---------- */
+function byteReader(file) {
+  let stream = file.stream();
+  if (/\.gz$/i.test(file.name)) stream = stream.pipeThrough(new DecompressionStream("gzip"));
+  const rd = stream.getReader();
+  let left = new Uint8Array(0);
+  return {
+    async take(n) {
+      const out = new Uint8Array(n); let w = 0;
+      while (w < n) {
+        if (!left.length) { const { done, value } = await rd.read(); if (done) throw new Error("The file ended early."); left = value; }
+        const k = Math.min(n - w, left.length); out.set(left.subarray(0, k), w); w += k; left = left.subarray(k);
+      }
+      return out;
+    },
+    cancel() { try { rd.cancel(); } catch {} },
+  };
+}
+const NII_TYPES = { 2: [Uint8Array, 1], 4: [Int16Array, 2], 8: [Int32Array, 4], 16: [Float32Array, 4], 64: [Float64Array, 8], 256: [Int8Array, 1], 512: [Uint16Array, 2], 768: [Uint32Array, 4] };
+async function niftiVolume(file, budget, progress) {
+  const br = byteReader(file);
+  const h = await br.take(348), dv = new DataView(h.buffer);
+  if (dv.getInt32(0, true) !== 348) { br.cancel(); return null; } // NIfTI-2 or big-endian: let NiiVue handle it
+  const dim = [1, 2, 3].map((i) => dv.getInt16(40 + 2 * i, true)), dt = dv.getInt16(70, true);
+  const pix = [1, 2, 3].map((i) => Math.abs(dv.getFloat32(76 + 4 * i, true)) || 1);
+  const N = dim[0] * dim[1] * dim[2], T = NII_TYPES[dt];
+  if (N <= budget || !T) { br.cancel(); return null; }
+  const voxOff = Math.max(352, Math.round(dv.getFloat32(108, true)));
+  let sl = dv.getFloat32(112, true), si = dv.getFloat32(116, true);
+  if (!isFinite(sl) || sl === 0) { sl = 1; si = 0; } if (!isFinite(si)) si = 0;
+  const sform = dv.getInt16(254, true) > 0;
+  const S = sform ? [0, 1, 2].map((r) => [0, 1, 2, 3].map((c) => dv.getFloat32(280 + 16 * r + 4 * c, true))) : [[pix[0], 0, 0, 0], [0, pix[1], 0, 0], [0, 0, pix[2], 0]];
+  await br.take(voxOff - 348);
+  const [X, Y, Z] = dim, F = factorFor(N, budget), ox = Math.ceil(X / F), oy = Math.ceil(Y / F), oz = Math.ceil(Z / F), op = ox * oy;
+  const isFloat = dt === 16 || dt === 64;
+  const vol = isFloat ? new Float32Array(op * oz) : new Int16Array(op * oz), acc = new Float32Array(op), cnt = new Uint16Array(op);
+  const xi = new Int32Array(X); for (let i = 0; i < X; i++) xi[i] = (i / F) | 0;
+  const flush = (kz) => { for (let i = 0; i < op; i++) { let v = cnt[i] ? acc[i] / cnt[i] : 0; if (!isFloat) { v = Math.round(v); v = v < -32768 ? -32768 : v > 32767 ? 32767 : v; } vol[kz * op + i] = v; } acc.fill(0); cnt.fill(0); };
+  let cur = 0;
+  for (let k = 0; k < Z; k++) {
+    const kz = (k / F) | 0; if (kz !== cur) { flush(cur); cur = kz; }
+    const p = new T[0]((await br.take(X * Y * T[1])).buffer);
+    for (let j = 0; j < Y; j++) { const row = ((j / F) | 0) * ox, base = j * X; for (let i = 0; i < X; i++) { const o = row + xi[i]; acc[o] += p[base + i] * sl + si; cnt[o]++; } }
+    if (k % 16 === 15) { progress(`Reading slice ${k + 1} / ${Z} · ${F}× smaller`); await tick(); }
+  }
+  flush(cur); br.cancel();
+  const srow = S.map((row) => [row[0] * F, row[1] * F, row[2] * F, row[3] + ((F - 1) / 2) * (row[0] + row[1] + row[2])]);
+  const name = file.name.replace(/\.nii(\.gz)?$/i, "") + "-small.nii";
+  return { file: new File([makeNifti(vol, [ox, oy, oz], pix.map((p) => p * F), srow)], name), factor: F, full: [X, Y, Z] };
+}
 
-/* Turns picked files (zip / dcm / nii) into one NIfTI File plus a label. */
-export async function readScan(list, progress) {
-  const entries = [];
+/* Turns picked files (zip / dcm / nii) into one NIfTI File NiiVue can hold in memory. */
+export async function readScan(list, progress, budget = voxelBudget()) {
+  const srcs = [];
   for (const f of list) {
     if (/\.zip$/i.test(f.name)) {
-      const zip = await JSZip.loadAsync(f);
-      const files = Object.values(zip.files).filter((e) => !e.dir && !/(^|\/)(__MACOSX|\.)/.test(e.name));
-      let i = 0;
-      for (const e of files) {
-        if (++i % 40 === 0) { progress(`Unzipping ${i} / ${files.length}`); await tick(); }
-        entries.push({ name: e.name, buf: await e.async("arraybuffer") });
-      }
-    } else entries.push({ name: f.name, file: f });
+      progress("Opening zip…");
+      const zr = new ZipReader(new BlobReader(f));
+      for (const e of await zr.getEntries()) if (!e.directory && !/(^|\/)(__MACOSX|\.)/.test(e.filename)) srcs.push(zipSource(e));
+    } else srcs.push(fileSource(f));
   }
-  const nii = entries.find((e) => /\.nii(\.gz)?$/i.test(e.name));
-  if (nii) {
-    const name = nii.name.split("/").pop();
-    return { file: nii.file || new File([nii.buf], name), label: name };
+  const niiSrc = srcs.find((s) => /\.nii(\.gz)?$/i.test(s.name));
+  if (niiSrc) {
+    const name = niiSrc.name.split("/").pop();
+    const file = list.find((f) => f.name === niiSrc.name) || new File([await niiSrc.all()], name);
+    progress("Reading NIfTI…");
+    const small = await niftiVolume(file, budget, progress);
+    return small ? { ...small, label: name } : { file, label: name, factor: 1 };
   }
-  progress("Parsing DICOM…"); await tick();
   const series = {};
   let compressed = 0, i = 0;
-  for (const e of entries) {
-    const ds = parseDicom(e.buf || (await e.file.arrayBuffer()));
-    if (++i % 50 === 0) { progress(`Parsing DICOM ${i} / ${entries.length}`); await tick(); }
-    if (!ds) continue;
-    if (ds.compressed) { compressed++; continue; }
-    const uid = ds.string("x0020000e") || "one";
-    (series[uid] = series[uid] || []).push(ds);
+  for (const s of srcs) {
+    const m = await dicomHeader(s); s.drop();
+    if (++i % 25 === 0) { progress(`Scanning files ${i} / ${srcs.length}`); await tick(); }
+    if (!m) continue;
+    if (m.compressed) { compressed++; continue; }
+    (series[m.uid] = series[m.uid] || []).push(m);
   }
-  const best = Object.values(series).sort((a, b) => b.length - a.length)[0];
+  const best = Object.values(series).sort((a, b) => b.reduce((t, m) => t + m.frames, 0) - a.reduce((t, m) => t + m.frames, 0))[0];
   if (!best) throw new Error(compressed ? "These DICOM files use compressed pixel data, which Pocket Slicer can't decode yet." : "No readable image files found.");
-  progress(`Building volume from ${best.length} file${best.length > 1 ? "s" : ""}…`); await tick();
-  const label = (best[0].string("x0008103e") || best[0].string("x00080060") || "DICOM series").trim();
-  return { file: dicomToNifti(best), label };
+  const v = await dicomVolume(best, budget, progress);
+  return { ...v, label: best[0].label };
 }
 
 /* ---------- Segmentation helpers (operate on NiiVue's RAS drawing bitmap) ---------- */

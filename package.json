@@ -9,6 +9,8 @@
   },
   "dependencies": {
     "@niivue/niivue": "0.69.0",
+    "@zip.js/zip.js": "2.25.0",
+    "@zip.js/zip.js": "^2.25.0",
     "dicom-parser": "1.8.21",
     "esbuild": "^0.24.0",
     "jszip": "3.10.1",

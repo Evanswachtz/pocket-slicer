@@ -427,7 +427,7 @@ export default function PocketSlicer() {
     setSeg({ vox: c, ml: (c * p[1] * p[2] * p[3]) / 1000 });
   };
 
-  async function show(file, label) {
+  async function show(file, label, factor = 1, full = null) {
     const n = nv(); if (!n) return;
     setBusy("Loading volume…"); setErr(""); await tick();
     try {
@@ -437,9 +437,12 @@ export default function PocketSlicer() {
       const img = await NVImage.loadFromFile({ file, name: file.name });
       n.addVolume(img);
       const v = n.volumes[0];
-      const isHU = v.global_min < -500 && v.global_min > -4000;
-      const lo = Math.floor(v.global_min), hi = Math.ceil(v.global_max);
-      setScan({ label, dims: v.dimsRAS.slice(1, 4), pix: v.pixDimsRAS.slice(1, 4), min: lo, max: hi, isHU });
+      const sl = isFinite(v.hdr.scl_slope) && v.hdr.scl_slope !== 0 ? v.hdr.scl_slope : 1, si = isFinite(v.hdr.scl_inter) ? v.hdr.scl_inter : 0;
+      let mn = Infinity, mx = -Infinity; const im = v.img;
+      for (let i = 0; i < im.length; i++) { const x = im[i]; if (x < mn) mn = x; if (x > mx) mx = x; }
+      const a0 = mn * sl + si, a1 = mx * sl + si, lo = Math.floor(Math.min(a0, a1)), hi = Math.ceil(Math.max(a0, a1));
+      const isHU = lo < -500 && lo > -4000 && hi > 200;
+      setScan({ label, dims: v.dimsRAS.slice(1, 4), pix: v.pixDimsRAS.slice(1, 4), min: lo, max: hi, isHU, factor, full });
       setThr([isHU ? 300 : Math.round(lo + (hi - lo) / 2), hi]);
       setWin(isHU ? { lo: -600, hi: 1400, preset: "bone" } : { lo: v.robust_min, hi: v.robust_max, preset: "auto" });
       n.createEmptyDrawing(); n.drawAddUndoBitmap();
@@ -450,7 +453,7 @@ export default function PocketSlicer() {
   async function openFiles(list) {
     if (!ready) return;
     setBusy("Reading files…"); setErr(""); await tick();
-    try { const { file, label } = await readScan(list, setBusy); await show(file, label); }
+    try { const r = await readScan(list, setBusy); await show(r.file, r.label, r.factor, r.full); }
     catch (e) { setBusy(""); setErr(e.message || String(e)); }
   }
   async function loadPhantom() { if (!ready) return; setBusy("Generating test phantom…"); await tick(); await show(phantom(), "Test phantom"); }
@@ -532,7 +535,7 @@ export default function PocketSlicer() {
   }
 
   /* ================= Tabs ================= */
-  const L = scan ? `${scan.dims.join("×")} · ${scan.pix.map((p) => p.toFixed(2)).join("×")} mm` : "";
+  const L = scan ? `${scan.dims.join("×")} · ${scan.pix.map((p) => p.toFixed(2)).join("×")} mm${scan.factor > 1 ? ` · ${scan.factor}× smaller` : ""}` : "";
   const level = Math.round((win.lo + win.hi) / 2), width = Math.max(1, Math.round(win.hi - win.lo));
   const setLW = (lv, wd) => setWin({ lo: lv - wd / 2, hi: lv + wd / 2, preset: "" });
   const rMin = scan ? scan.min : -1000, rMax = scan ? scan.max : 3000;
@@ -664,6 +667,7 @@ export default function PocketSlicer() {
                 <Stat label="Voxel" value={scan.pix.map((p) => p.toFixed(2)).join("×")} unit="mm" />
                 <Stat label="Range" value={`${scan.min}…${scan.max}`} />
                 <Stat label="Units" value={scan.isHU ? "HU" : "raw"} />
+                {scan.factor > 1 && <p className="col-span-2 text-[12px] text-[rgb(var(--mute))]">Original {scan.full.join("×")} was averaged down {scan.factor}× per axis so it fits in this device's memory.</p>}
               </div>
             ) : <p className="text-[13px] text-[rgb(var(--mute))]">No scan open yet.</p>}
             <Group title="Open">
