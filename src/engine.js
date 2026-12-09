@@ -28,6 +28,15 @@ export function makeNifti(data, dims, pix, srow) {
   return buf;
 }
 
+/* Changes the slice spacing of a NIfTI-1 file we made, without copying the voxels. */
+export async function respaceNifti(file, ratio) {
+  const h = await file.slice(0, 352).arrayBuffer(), dv = new DataView(h);
+  if (dv.getInt32(0, true) !== 348) throw new Error("Not a NIfTI-1 file.");
+  dv.setFloat32(76 + 12, dv.getFloat32(76 + 12, true) * ratio, true);
+  for (let r = 0; r < 3; r++) dv.setFloat32(280 + 16 * r + 8, dv.getFloat32(280 + 16 * r + 8, true) * ratio, true);
+  return new File([h, file.slice(352)], file.name);
+}
+
 /* ---------- Synthetic test phantom (made up, not patient data) ---------- */
 export function phantom() {
   const X = 168, Y = 168, Z = 150, d = new Int16Array(X * Y * Z);
@@ -221,7 +230,8 @@ async function dicomHeader(src) {
       inter: parseFloat(ds.string("x00281052") || rs?.string("x00281052") || "0") || 0,
       iop: nums(ds, "x00200037") || nums(seqDs(sg, "x00209116"), "x00200037"),
       ps: nums(ds, "x00280030") || nums(pm, "x00280030"),
-      thk: parseFloat(ds.string("x00180088") || ds.string("x00180050") || pm?.string("x00180050") || "0") || 0,
+      ...(() => { const pf = seqDs(seqDs(ds, "x52009230"), "x00289110"), g = (t) => parseFloat(ds.string(t) || pm?.string(t) || pf?.string(t) || "0") || 0;
+        return { sbs: g("x00180088"), thk: g("x00180050"), loc: parseFloat(ds.string("x00201041") || "NaN") }; })(),
       inst: parseInt(ds.string("x00200013") || "0", 10) || 0,
       label: (ds.string("x0008103e") || ds.string("x00080060") || "DICOM series").trim(),
     };
@@ -290,14 +300,24 @@ async function dicomVolume(metas, budget, progress) {
     if (m.rows !== rows || m.cols !== cols) continue;
     for (let f = 0; f < m.frames; f++) {
       let ipp = m.ipps[f];
-      if (!ipp) { const k = (m.frames > 1 ? f : m.inst) * (m.thk || 1); ipp = [n[0] * k, n[1] * k, n[2] * k]; }
-      sl.push({ m, f, ipp, d: ipp[0] * n[0] + ipp[1] * n[1] + ipp[2] * n[2] });
+      let guessed = false;
+      if (!ipp) {
+        guessed = true;
+        const k = m.frames === 1 && isFinite(m.loc) ? m.loc : (m.frames > 1 ? f : m.inst) * (m.sbs || m.thk || ps[0]);
+        if (m.frames === 1 && isFinite(m.loc)) guessed = false;
+        ipp = [n[0] * k, n[1] * k, n[2] * k];
+      }
+      sl.push({ m, f, ipp, guessed, d: ipp[0] * n[0] + ipp[1] * n[1] + ipp[2] * n[2] });
     }
   }
   sl.sort((a, b) => a.d - b.d);
   const Z = sl.length;
-  let dz = Z > 1 ? Math.abs(sl[1].d - sl[0].d) : m0.thk || 1;
-  if (!(dz > 1e-4)) dz = 1;
+  // slice spacing: real positions first, then the spacing tags, else assume cubic voxels (normal for CBCT)
+  let dz = 0, zsrc = "";
+  if (Z > 1 && !sl[0].guessed && !sl[1].guessed) { dz = Math.abs(sl[Math.min(Z - 1, Math.floor(Z / 2) + 1)].d - sl[Math.floor(Z / 2)].d); zsrc = "slice positions"; }
+  if (!(dz > 1e-4) && m0.sbs > 0) { dz = m0.sbs; zsrc = "Spacing Between Slices tag"; }
+  if (!(dz > 1e-4) && m0.thk > 0) { dz = m0.thk; zsrc = "Slice Thickness tag"; }
+  if (!(dz > 1e-4)) { dz = ps[0]; zsrc = "assumed equal to pixel size"; }
   const F = factorFor(np * Z, budget);
   crumb("reading slices", { series: `${cols}×${rows}×${Z}`, factor: F, codec: (m0.kind ? CODEC_NAME[m0.kind] : "uncompressed") + (m0.src.streaming ? ", streamed from zip" : "") });
   const acc = makeAcc(cols, rows, Z, F);
@@ -328,7 +348,7 @@ async function dicomVolume(metas, budget, progress) {
   const orig = [0, 1, 2].map((a) => o[a] + h * (r[a] * ps[1] + c[a] * ps[0] + n[a] * dz));
   const lps = col.map((row, a) => [...row, orig[a]]);
   const srow = [lps[0].map((v) => -v), lps[1].map((v) => -v), lps[2]]; // LPS → RAS
-  return { file: new File([makeNifti(vol, [ox, oy, oz], [dx, dy, dZ], srow)], "dicom-series.nii"), factor: F, full: [cols, rows, Z] };
+  return { file: new File([makeNifti(vol, [ox, oy, oz], [dx, dy, dZ], srow)], "dicom-series.nii"), factor: F, full: [cols, rows, Z], z: { dz, src: zsrc, px: ps[0], tags: { positions: !sl[0].guessed, sbs: m0.sbs, thk: m0.thk } } };
 }
 
 /* ---------- NIfTI: stream it (gzip too) and downsample when it is over budget ---------- */

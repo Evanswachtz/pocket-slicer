@@ -5,7 +5,7 @@ import {
   FlaskConical, X, ChevronRight, Check, Scissors, Layers, CircleOff,
 } from "lucide-react";
 import { Niivue, NVImage } from "@niivue/niivue";
-import { readScan, phantom, keepLargest, buildMesh, stl, JSZip, crumb, lastCrumb, voxelBudget } from "./engine.js";
+import { readScan, phantom, keepLargest, buildMesh, stl, JSZip, crumb, lastCrumb, voxelBudget, respaceNifti } from "./engine.js";
 
 /* ============================================================
    Pocket Slicer // a simplified 3D Slicer for phones
@@ -431,7 +431,10 @@ export default function PocketSlicer() {
     setSeg({ vox: c, ml: (c * p[1] * p[2] * p[3]) / 1000 });
   };
 
-  async function show(file, label, factor = 1, full = null) {
+  const fileRef2 = useRef(null);
+  const [dzIn, setDzIn] = useState("");
+  async function show(file, label, factor = 1, full = null, z = null) {
+    fileRef2.current = file;
     const n = nv(); if (!n) return;
     setBusy("Loading volume…"); setErr(""); await tick();
     try {
@@ -448,7 +451,8 @@ export default function PocketSlicer() {
       for (let i = 0; i < im.length; i++) { const x = im[i]; if (x < mn) mn = x; if (x > mx) mx = x; }
       const a0 = mn * sl + si, a1 = mx * sl + si, lo = Math.floor(Math.min(a0, a1)), hi = Math.ceil(Math.max(a0, a1));
       const isHU = lo < -500 && lo > -4000 && hi > 200;
-      setScan({ label, dims: v.dimsRAS.slice(1, 4), pix: v.pixDimsRAS.slice(1, 4), min: lo, max: hi, isHU, factor, full });
+      setScan({ label, dims: v.dimsRAS.slice(1, 4), pix: v.pixDimsRAS.slice(1, 4), min: lo, max: hi, isHU, factor, full, z, gz: /\.gz$/i.test(file.name) });
+      setDzIn(z ? String(+z.dz.toFixed(3)) : "");
       setThr([isHU ? 300 : Math.round(lo + (hi - lo) / 2), hi]);
       setWin(isHU ? { lo: -600, hi: 1400, preset: "bone" } : { lo: v.robust_min, hi: v.robust_max, preset: "auto" });
       n.createEmptyDrawing(); n.drawAddUndoBitmap();
@@ -460,7 +464,7 @@ export default function PocketSlicer() {
   async function openFiles(list) {
     if (!ready) return;
     setBusy("Reading files…"); setErr(""); await tick();
-    try { const r = await readScan(list, setBusy, voxelBudget(lowMem)); await show(r.file, r.label, r.factor, r.full); }
+    try { const r = await readScan(list, setBusy, voxelBudget(lowMem)); await show(r.file, r.label, r.factor, r.full, r.z); }
     catch (e) { crumb(null); setBusy(""); setErr(e.message || String(e)); }
   }
   async function loadPhantom() { if (!ready) return; setBusy("Generating test phantom…"); await tick(); await show(phantom(), "Test phantom"); }
@@ -489,6 +493,15 @@ export default function PocketSlicer() {
     const ax = view === 1 ? 1 : view === 2 ? 0 : 2;
     n.scene.crosshairPos[ax] = Math.min(0.999, Math.max(0.001, val / 1000)); n.drawScene(); n.createOnLocationChange?.();
   };
+
+  /* ---- slice spacing fix ---- */
+  async function respace(newDz) {
+    const z = scan?.z, f = fileRef2.current;
+    if (!z || !f || !(newDz > 0) || Math.abs(newDz - z.dz) < 1e-6) return;
+    setBusy("Re-spacing slices…");
+    try { const nf = await respaceNifti(f, newDz / z.dz); await show(nf, scan.label, scan.factor, scan.full, { ...z, dz: newDz, src: "set by you" }); }
+    catch (e) { setBusy(""); setErr(e.message || String(e)); }
+  }
 
   /* ---- segmentation ---- */
   async function threshold() {
@@ -559,6 +572,19 @@ export default function PocketSlicer() {
         <Slider label="Level" min={rMin} max={rMax} value={level} onChange={(lv) => setLW(lv, width)} />
         <Slider label="Width" min={1} max={Math.max(2, rMax - rMin)} value={width} onChange={(wd) => setLW(level, wd)} />
       </Card>
+      {scan?.z && (
+        <Card title="Proportions" icon={Ruler} right={scan.z.dz / scan.z.px > 1.5 || scan.z.src.startsWith("assumed") ? <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-[rgb(var(--warn)/0.15)] text-[rgb(var(--warn))]">check</span> : null}>
+          <p className="text-[13px] text-[rgb(var(--ink3))] mb-2">Slices are <span className="font-mono text-[rgb(var(--ink))]">{+scan.z.dz.toFixed(3)} mm</span> apart ({scan.z.src}); pixels are <span className="font-mono text-[rgb(var(--ink))]">{+scan.z.px.toFixed(3)} mm</span>. If the scan looks stretched or squashed, fix it here.</p>
+          <div className="flex flex-wrap gap-2 items-center">
+            <Btn on={Math.abs(scan.z.dz - scan.z.px) < 1e-4} onClick={() => respace(scan.z.px)}>Cubic voxels ({+scan.z.px.toFixed(3)} mm)</Btn>
+            <label className="flex items-center gap-2">
+              <input inputMode="decimal" value={dzIn} onChange={(e) => setDzIn(e.target.value.replace(",", "."))} className="w-[5.5rem] min-h-[44px] rounded-xl bg-[rgb(var(--bg))] border border-[rgb(var(--line))] px-3 font-mono text-base text-[rgb(var(--ink))] focus:outline-none focus:border-[rgb(var(--ink3))]" aria-label="Slice spacing in mm" />
+              <span className="text-[13px] text-[rgb(var(--mute))]">mm</span>
+            </label>
+            <Btn onClick={() => respace(parseFloat(dzIn))} disabled={!(parseFloat(dzIn) > 0)}>Apply</Btn>
+          </div>
+        </Card>
+      )}
       <Card title="Slice" icon={Layers}>
         <Slider label="Position" min={0} max={1000} value={slicePos} onChange={moveSlice} out={Math.round(slicePos / 10) + "%"} />
         <p className="text-[12px] text-[rgb(var(--mute))]">Moves through the {view === 1 ? "coronal" : view === 2 ? "sagittal" : "axial"} slices.</p>
