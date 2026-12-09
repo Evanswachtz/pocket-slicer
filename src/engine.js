@@ -96,10 +96,33 @@ function zipSource(e, outer, budget) {
     const base = async () => { if (start === null) { const h = new DataView(await outer.slice(e.offset, e.offset + 30).arrayBuffer()); start = e.offset + 30 + h.getUint16(26, true) + h.getUint16(28, true); } return start; };
     return { name: e.filename, size: e.uncompressedSize, read: async (a, b) => { const o = await base(); return outer.slice(o + a, o + b).arrayBuffer(); }, all: async () => { const o = await base(); return outer.slice(o, o + e.uncompressedSize).arrayBuffer(); }, drop() {} };
   }
-  if (e.uncompressedSize > budget * 6) throw new Error(`"${e.filename.split("/").pop()}" is ${Math.round(e.uncompressedSize / 1048576)} MB inside a compressed zip, too big to unpack on this device. Pick the file itself instead of the zip.`);
+  if (e.uncompressedSize > 48e6) { // big compressed entry: never hold it whole, decompress it as a stream instead
+    const open = () => { const ts = new TransformStream(); e.getData(ts.writable).catch(() => {}); return streamReader(ts.readable); };
+    return { name: e.filename, size: e.uncompressedSize, streaming: true, open, drop() {} };
+  }
   let cache = null;
   const all = async () => { const u = await e.getData(new Uint8ArrayWriter()); return u.byteOffset === 0 && u.byteLength === u.buffer.byteLength ? u.buffer : u.slice().buffer; };
   return { name: e.filename, size: e.uncompressedSize, all, read: async (a, b) => { if (!cache) cache = await all(); return cache.slice(a, b); }, drop() { cache = null; } };
+}
+
+/* Sequential reader over a ReadableStream: take(n) bytes, skip(n), or peek at the end. */
+function streamReader(stream) {
+  const rd = stream.getReader();
+  let left = new Uint8Array(0), done = false;
+  const fill = async () => { if (left.length || done) return; const r = await rd.read(); if (r.done) done = true; else left = r.value; };
+  return {
+    async take(n, soft = false) {
+      const out = new Uint8Array(n); let w = 0;
+      while (w < n) {
+        await fill();
+        if (!left.length) { if (soft) return out.subarray(0, w); throw new Error("The file ended early."); }
+        const k = Math.min(n - w, left.length); out.set(left.subarray(0, k), w); w += k; left = left.subarray(k);
+      }
+      return out;
+    },
+    async skip(n) { while (n > 0) { await fill(); if (!left.length) return; const k = Math.min(n, left.length); left = left.subarray(k); n -= k; } },
+    cancel() { try { rd.cancel(); } catch {} },
+  };
 }
 
 /* ---------- DICOM: header pass, then slice-by-slice pixel pass ---------- */
@@ -171,11 +194,14 @@ const seqDs = (ds, seq, sub, idx) => {
 };
 async function dicomHeader(src) {
   let len = src.size <= 16e6 ? src.size : 4e6;
+  if (src.streaming) len = Math.min(src.size, 16e6);
   for (;;) {
-    const buf = len >= src.size ? await src.all() : await src.read(0, len);
+    let buf;
+    if (src.streaming) { const r = src.open(); buf = (await r.take(len, true)).buffer; r.cancel(); }
+    else buf = len >= src.size ? await src.all() : await src.read(0, len);
     let ds;
     try { ds = dicomParser.parseDicom(new Uint8Array(buf), { untilTag: "x7fe00010" }); }
-    catch (e) { if (len >= src.size || /DICM/.test(String(e))) return null; len = Math.min(src.size, len * 4); continue; }
+    catch (e) { if (len >= src.size || /DICM/.test(String(e)) || src.streaming) return null; len = Math.min(src.size, len * 4); continue; }
     const px = ds.elements.x7fe00010;
     if (!px) return null;
     const ts = (ds.string("x00020010") || "1.2.840.10008.1.2.1").trim();
@@ -185,7 +211,7 @@ async function dicomHeader(src) {
     const frames = parseInt(ds.string("x00280008") || "1", 10) || 1;
     const ipps = [];
     for (let f = 0; f < frames; f++) ipps.push(frames > 1 ? nums(seqDs(ds, "x52009230", "x00209113", f), "x00200032") : nums(ds, "x00200032"));
-    const frags = kind ? await fragments(src, buf, px.dataOffset, frames) : null;
+    const frags = kind && !src.streaming ? await fragments(src, buf, px.dataOffset, frames) : null;
     return {
       src, frames, ipps, pxOff: px.dataOffset, kind, frags,
       uid: ds.string("x0020000e") || "one",
@@ -200,6 +226,59 @@ async function dicomHeader(src) {
       label: (ds.string("x0008103e") || ds.string("x00080060") || "DICOM series").trim(),
     };
   }
+}
+/* Averages full-resolution frames into the downsampled volume; each output slice is written once all its frames arrived. */
+function makeAcc(cols, rows, Z, F) {
+  const ox = Math.ceil(cols / F), oy = Math.ceil(rows / F), oz = Math.ceil(Z / F), op = ox * oy;
+  const vol = new Int16Array(op * oz), pending = new Map();
+  const xi = new Int32Array(cols); for (let i = 0; i < cols; i++) xi[i] = (i / F) | 0;
+  return {
+    ox, oy, oz, vol,
+    add(rank, p, m) {
+      const kz = (rank / F) | 0, need = Math.min(F, Z - kz * F);
+      let b = pending.get(kz);
+      if (!b) { b = { acc: new Float32Array(op), cnt: new Uint16Array(op), n: 0 }; pending.set(kz, b); }
+      const { acc, cnt } = b;
+      for (let j = 0; j < rows; j++) {
+        const row = ((j / F) | 0) * ox, base = j * cols;
+        for (let i = 0; i < cols; i++) { const o = row + xi[i]; acc[o] += p[base + i] * m.slope + m.inter; cnt[o]++; }
+      }
+      if (++b.n === need) {
+        for (let i = 0; i < op; i++) { const v = cnt[i] ? Math.round(acc[i] / cnt[i]) : 0; vol[kz * op + i] = v < -32768 ? -32768 : v > 32767 ? 32767 : v; }
+        pending.delete(kz);
+      }
+    },
+  };
+}
+async function toPixels(m, enc, np) {
+  let raw;
+  if (m.kind) {
+    let out = (await codec(m.kind))(enc, m, np);
+    if (out.byteOffset % 2) out = out.slice();
+    raw = out.buffer.byteLength === out.byteLength ? out.buffer : out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+  } else raw = enc.byteOffset % 2 ? enc.slice().buffer : enc.buffer.slice(enc.byteOffset, enc.byteOffset + enc.byteLength);
+  return m.bits === 8 ? new Uint8Array(raw, 0, np) : m.signed ? new Int16Array(raw, 0, np) : new Uint16Array(raw, 0, np);
+}
+/* Reads every frame of a streamed (compressed-zip) DICOM in file order. */
+async function streamFrames(m, np, onFrame) {
+  const r = m.src.open();
+  try {
+    await r.skip(m.pxOff);
+    if (!m.kind) { const bytes = m.bits / 8; for (let f = 0; f < m.frames; f++) await onFrame(f, await r.take(np * bytes)); return; }
+    let bot = null, frame = 0, rel = 0, parts = [];
+    const emit = async () => { if (!parts.length) return; const tot = parts.reduce((t, q) => t + q.length, 0), enc = new Uint8Array(tot); let w = 0; for (const q of parts) { enc.set(q, w); w += q.length; } parts = []; await onFrame(frame++, enc); };
+    for (;;) {
+      const h = await r.take(8, true); if (h.length < 8) break;
+      const dv = new DataView(h.buffer), g = dv.getUint16(0, true), el = dv.getUint16(2, true), len = dv.getUint32(4, true);
+      if (g !== 0xfffe || el !== 0xe000) break;
+      const data = await r.take(len);
+      if (bot === null) { bot = []; const b = new DataView(data.buffer); for (let i = 0; i + 4 <= len; i += 4) bot.push(b.getUint32(i, true)); continue; }
+      if (m.frames > 1 && parts.length && (bot.length === m.frames ? frame + 1 < m.frames && rel >= bot[frame + 1] : true)) await emit();
+      parts.push(data); rel += 8 + len;
+      if (frame >= m.frames) break;
+    }
+    await emit();
+  } finally { r.cancel(); }
 }
 async function dicomVolume(metas, budget, progress) {
   const m0 = metas[0], rows = m0.rows, cols = m0.cols, np = rows * cols;
@@ -220,37 +299,30 @@ async function dicomVolume(metas, budget, progress) {
   let dz = Z > 1 ? Math.abs(sl[1].d - sl[0].d) : m0.thk || 1;
   if (!(dz > 1e-4)) dz = 1;
   const F = factorFor(np * Z, budget);
-  crumb("reading slices", { series: `${cols}×${rows}×${Z}`, factor: F, codec: m0.kind ? CODEC_NAME[m0.kind] : "uncompressed" });
-  const ox = Math.ceil(cols / F), oy = Math.ceil(rows / F), oz = Math.ceil(Z / F), op = ox * oy;
-  const vol = new Int16Array(op * oz), acc = new Float32Array(op), cnt = new Uint16Array(op);
-  const xi = new Int32Array(cols); for (let i = 0; i < cols; i++) xi[i] = (i / F) | 0;
-  let cur = 0, lastSrc = null;
-  const flush = (kz) => { for (let i = 0; i < op; i++) { const v = cnt[i] ? Math.round(acc[i] / cnt[i]) : 0; vol[kz * op + i] = v < -32768 ? -32768 : v > 32767 ? 32767 : v; } acc.fill(0); cnt.fill(0); };
+  crumb("reading slices", { series: `${cols}×${rows}×${Z}`, factor: F, codec: (m0.kind ? CODEC_NAME[m0.kind] : "uncompressed") + (m0.src.streaming ? ", streamed from zip" : "") });
+  const acc = makeAcc(cols, rows, Z, F);
+  let done = 0;
+  const step = async () => { if (++done % 16 === 0) { const t = `Reading slice ${done} / ${Z}${F > 1 ? ` · ${F}× smaller` : ""}`; progress(t); crumb(t); await tick(); } };
+  // streamed sources go frame by frame in file order; ranks say where each frame lands
+  const ranks = new Map();
+  sl.forEach((x, k) => { if (x.m.src.streaming) { if (!ranks.has(x.m)) ranks.set(x.m, new Int32Array(x.m.frames).fill(-1)); ranks.get(x.m)[x.f] = k; } });
+  for (const [m, rk] of ranks) await streamFrames(m, np, async (f, enc) => { if (f < rk.length && rk[f] >= 0) acc.add(rk[f], await toPixels(m, enc, np), m); await step(); });
+  let lastSrc = null;
   for (let k = 0; k < Z; k++) {
-    const { m, f } = sl[k], kz = (k / F) | 0;
-    if (kz !== cur) { flush(cur); cur = kz; }
+    const { m, f } = sl[k];
+    if (m.src.streaming) continue;
     if (lastSrc && lastSrc !== m.src) lastSrc.drop();
     lastSrc = m.src;
-    let raw;
+    let enc;
     if (m.kind) {
-      const parts = m.frags[f], tot = parts.reduce((t, q) => t + q.len, 0), enc = new Uint8Array(tot);
+      const parts = m.frags[f], tot = parts.reduce((t, q) => t + q.len, 0); enc = new Uint8Array(tot);
       let w = 0; for (const q of parts) { enc.set(new Uint8Array(await m.src.read(q.off, q.off + q.len)), w); w += q.len; }
-      const dec = await codec(m.kind);
-      let out = dec(enc, m, np);
-      if (out.byteOffset % 2) out = out.slice();
-      raw = out.buffer.byteLength === out.byteLength ? out.buffer : out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
-    } else {
-      const bytes = m.bits / 8, off = m.pxOff + f * np * bytes;
-      raw = await m.src.read(off, off + np * bytes);
-    }
-    const p = m.bits === 8 ? new Uint8Array(raw, 0, np) : m.signed ? new Int16Array(raw, 0, np) : new Uint16Array(raw, 0, np);
-    for (let j = 0; j < rows; j++) {
-      const row = ((j / F) | 0) * ox, base = j * cols;
-      for (let i = 0; i < cols; i++) { const o = row + xi[i]; acc[o] += p[base + i] * m.slope + m.inter; cnt[o]++; }
-    }
-    if (k % 16 === 15) { const t = `Reading slice ${k + 1} / ${Z}${F > 1 ? ` · ${F}× smaller` : ""}`; progress(t); crumb(t); await tick(); }
+    } else { const bytes = m.bits / 8, off = m.pxOff + f * np * bytes; enc = new Uint8Array(await m.src.read(off, off + np * bytes)); }
+    acc.add(k, await toPixels(m, enc, np), m);
+    await step();
   }
-  flush(cur); lastSrc && lastSrc.drop();
+  lastSrc && lastSrc.drop();
+  const { ox, oy, oz, vol } = acc;
   const dx = ps[1] * F, dy = ps[0] * F, dZ = dz * F, o = sl[0].ipp, h = (F - 1) / 2;
   const col = [[r[0] * dx, c[0] * dy, n[0] * dZ], [r[1] * dx, c[1] * dy, n[1] * dZ], [r[2] * dx, c[2] * dy, n[2] * dZ]];
   const orig = [0, 1, 2].map((a) => o[a] + h * (r[a] * ps[1] + c[a] * ps[0] + n[a] * dz));
@@ -263,19 +335,7 @@ async function dicomVolume(metas, budget, progress) {
 function byteReader(file) {
   let stream = file.stream();
   if (/\.gz$/i.test(file.name)) stream = stream.pipeThrough(new DecompressionStream("gzip"));
-  const rd = stream.getReader();
-  let left = new Uint8Array(0);
-  return {
-    async take(n) {
-      const out = new Uint8Array(n); let w = 0;
-      while (w < n) {
-        if (!left.length) { const { done, value } = await rd.read(); if (done) throw new Error("The file ended early."); left = value; }
-        const k = Math.min(n - w, left.length); out.set(left.subarray(0, k), w); w += k; left = left.subarray(k);
-      }
-      return out;
-    },
-    cancel() { try { rd.cancel(); } catch {} },
-  };
+  return streamReader(stream);
 }
 const NII_TYPES = { 2: [Uint8Array, 1], 4: [Int16Array, 2], 8: [Int32Array, 4], 16: [Float32Array, 4], 64: [Float64Array, 8], 256: [Int8Array, 1], 512: [Uint16Array, 2], 768: [Uint32Array, 4] };
 async function niftiVolume(file, budget, progress) {
@@ -325,6 +385,7 @@ export async function readScan(list, progress, budget = voxelBudget()) {
   const niiSrc = srcs.find((s) => /\.nii(\.gz)?$/i.test(s.name));
   if (niiSrc) {
     const name = niiSrc.name.split("/").pop();
+    if (niiSrc.streaming) throw new Error("Large NIfTI files inside a zip aren't supported yet. Pick the .nii or .nii.gz file itself.");
     const file = list.find((f) => f.name === niiSrc.name) || new File([await niiSrc.all()], name);
     progress("Reading NIfTI…");
     const small = await niftiVolume(file, budget, progress);
