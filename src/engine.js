@@ -6,6 +6,7 @@
 import dicomParser from "dicom-parser";
 import JSZip from "jszip";
 import { ZipReader, BlobReader, Uint8ArrayWriter, configure } from "@zip.js/zip.js";
+import { Decoder as LosslessDecoder } from "jpeg-lossless-decoder-js";
 
 configure({ useWebWorkers: false });
 
@@ -61,10 +62,26 @@ export function phantom() {
 /* ---------- Memory budget ----------
    iOS kills a tab at roughly 1.5 GB. NiiVue keeps the volume on the CPU and the GPU plus a
    4-byte gradient texture for 3D, so we cap the voxel count and downsample bigger scans. */
-export function voxelBudget() {
+export function voxelBudget(low = false) {
   if (typeof navigator === "undefined") return 192e6;
   const touch = navigator.maxTouchPoints > 0, small = Math.min(screen.width, screen.height) < 1100;
-  return touch && small ? 32e6 : touch ? 64e6 : 192e6;
+  const b = touch && small ? 32e6 : touch ? 64e6 : 192e6;
+  return low ? b / 2.5 : b;
+}
+
+/* ---------- Crash notes: if iOS kills the tab, the next launch can say where it died ---------- */
+const CRUMB = "pocket-slicer-crumb";
+let crumbBase = {};
+export function crumb(stage, extra) {
+  try {
+    if (stage === null) { localStorage.removeItem(CRUMB); crumbBase = {}; return; }
+    if (extra) crumbBase = { ...crumbBase, ...extra };
+    localStorage.setItem(CRUMB, JSON.stringify({ ...crumbBase, stage, t: Date.now() }));
+  } catch { /* storage unavailable */ }
+}
+export function lastCrumb() {
+  try { const c = JSON.parse(localStorage.getItem(CRUMB) || "null"); localStorage.removeItem(CRUMB); return c && Date.now() - c.t < 864e5 ? c : null; }
+  catch { return null; }
 }
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const factorFor = (n, budget) => (n > budget ? Math.ceil(Math.cbrt(n / budget) - 1e-9) : 1);
@@ -73,7 +90,13 @@ const factorFor = (n, budget) => (n > budget ? Math.ceil(Math.cbrt(n / budget) -
 function fileSource(f) {
   return { name: f.name, size: f.size, read: (a, b) => f.slice(a, b).arrayBuffer(), all: () => f.arrayBuffer(), drop() {} };
 }
-function zipSource(e) {
+function zipSource(e, outer, budget) {
+  if (e.compressionMethod === 0 && !e.encrypted) {
+    let start = null;
+    const base = async () => { if (start === null) { const h = new DataView(await outer.slice(e.offset, e.offset + 30).arrayBuffer()); start = e.offset + 30 + h.getUint16(26, true) + h.getUint16(28, true); } return start; };
+    return { name: e.filename, size: e.uncompressedSize, read: async (a, b) => { const o = await base(); return outer.slice(o + a, o + b).arrayBuffer(); }, all: async () => { const o = await base(); return outer.slice(o, o + e.uncompressedSize).arrayBuffer(); }, drop() {} };
+  }
+  if (e.uncompressedSize > budget * 6) throw new Error(`"${e.filename.split("/").pop()}" is ${Math.round(e.uncompressedSize / 1048576)} MB inside a compressed zip, too big to unpack on this device. Pick the file itself instead of the zip.`);
   let cache = null;
   const all = async () => { const u = await e.getData(new Uint8ArrayWriter()); return u.byteOffset === 0 && u.byteLength === u.buffer.byteLength ? u.buffer : u.slice().buffer; };
   return { name: e.filename, size: e.uncompressedSize, all, read: async (a, b) => { if (!cache) cache = await all(); return cache.slice(a, b); }, drop() { cache = null; } };
@@ -81,6 +104,66 @@ function zipSource(e) {
 
 /* ---------- DICOM: header pass, then slice-by-slice pixel pass ---------- */
 const TS_OK = ["1.2.840.10008.1.2", "1.2.840.10008.1.2.1"];
+const TS_CODEC = {
+  "1.2.840.10008.1.2.4.90": "j2k", "1.2.840.10008.1.2.4.91": "j2k", "1.2.840.10008.1.2.4.201": "j2k", "1.2.840.10008.1.2.4.202": "j2k", "1.2.840.10008.1.2.4.203": "j2k",
+  "1.2.840.10008.1.2.4.80": "jls", "1.2.840.10008.1.2.4.81": "jls",
+  "1.2.840.10008.1.2.4.50": "jpeg8",
+  "1.2.840.10008.1.2.4.57": "jll", "1.2.840.10008.1.2.4.70": "jll",
+  "1.2.840.10008.1.2.5": "rle",
+};
+const CODEC_NAME = { j2k: "JPEG 2000", jls: "JPEG-LS", jpeg8: "JPEG", jll: "JPEG Lossless", rle: "RLE" };
+
+/* Encapsulated pixel data: walk the items after (7FE0,0010) and map fragments to frames. */
+async function fragments(src, buf, start, frames) {
+  const view = buf ? new DataView(buf) : null;
+  const head = async (pos) => (view && pos + 8 <= buf.byteLength ? view : new DataView(await src.read(pos, pos + 8)));
+  const at = (dv, pos) => (dv === view ? pos : 0);
+  let pos = start, bot = null, firstFrag = 0; const frags = [];
+  for (let guard = 0; guard < 1e6 && pos + 8 <= src.size; guard++) {
+    const dv = await head(pos), o = at(dv, pos);
+    const g = dv.getUint16(o, true), el = dv.getUint16(o + 2, true), len = dv.getUint32(o + 4, true);
+    if (g !== 0xfffe || el === 0xe0dd) break;
+    if (el !== 0xe000) throw new Error("Unexpected data inside the compressed pixel data.");
+    if (bot === null) {
+      bot = [];
+      if (len) { const b = view && pos + 8 + len <= buf.byteLength ? new DataView(buf, pos + 8, len) : new DataView(await src.read(pos + 8, pos + 8 + len)); for (let i = 0; i < len; i += 4) bot.push(b.getUint32(i, true)); }
+      pos += 8 + len; firstFrag = pos; continue;
+    }
+    frags.push({ off: pos + 8, len, rel: pos - firstFrag });
+    pos += 8 + len;
+  }
+  if (frags.length === frames) return frags.map((f) => [f]);
+  if (frames === 1) return [frags];
+  if (bot && bot.length === frames) return bot.map((b, i) => frags.filter((f) => f.rel >= b && (i + 1 === frames || f.rel < bot[i + 1])));
+  throw new Error(`Can't match ${frags.length} compressed fragments to ${frames} frames.`);
+}
+
+/* Decoders load on first use from codecs/ (pure JavaScript builds, no WebAssembly). */
+const CODEC_FILES = { j2k: ["openjpegjs_decode.js", "OpenJPEGJS", "J2KDecoder"], jls: ["charlsjs_decode.js", "CharLS", "JpegLSDecoder"], jpeg8: ["libjpegturbojs_decode.js", "libjpegturbojs_decode", "JPEGDecoder"] };
+const codecs = {};
+const loadScript = (url) => new Promise((res, rej) => { const el = document.createElement("script"); el.src = url; el.onload = res; el.onerror = () => rej(new Error("Could not load the " + url.split("/").pop() + " decoder.")); document.head.appendChild(el); });
+function rleDecode(bytes, m, np) {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength), ns = dv.getUint32(0, true), bps = m.bits / 8, out = new Uint8Array(np * bps);
+  for (let sg = 0; sg < ns; sg++) {
+    const end = sg + 1 < ns ? dv.getUint32(8 + 4 * sg, true) : bytes.length, bi = bps - 1 - sg;
+    let p = dv.getUint32(4 + 4 * sg, true), o = 0;
+    while (p < end && o < np) {
+      const n = (bytes[p++] << 24) >> 24;
+      if (n >= 0) for (let k = 0; k <= n && o < np; k++) out[o++ * bps + bi] = bytes[p++];
+      else if (n !== -128) { const v = bytes[p++]; for (let k = 0; k < 1 - n && o < np; k++) out[o++ * bps + bi] = v; }
+    }
+  }
+  return out;
+}
+async function codec(kind) {
+  if (codecs[kind]) return codecs[kind];
+  if (kind === "rle") return (codecs[kind] = rleDecode);
+  if (kind === "jll") return (codecs[kind] = (bytes, m) => { const out = new LosslessDecoder().decode(bytes.buffer, bytes.byteOffset, bytes.byteLength, m.bits <= 8 ? 1 : 2); return new Uint8Array(out.buffer, out.byteOffset, out.byteLength); });
+  const [file, glob, cls] = CODEC_FILES[kind];
+  if (!window[glob]) await loadScript("codecs/" + file);
+  const M = await window[glob](), dec = new M[cls]();
+  return (codecs[kind] = (bytes) => { dec.getEncodedBuffer(bytes.length).set(bytes); dec.decode(); return dec.getDecodedBuffer().slice(); });
+}
 const nums = (ds, tag) => { const s = ds && ds.string(tag); return s ? s.split("\\").map(Number) : null; };
 const seqDs = (ds, seq, sub, idx) => {
   try { const it = ds.elements[seq].items[idx || 0].dataSet; return sub ? it.elements[sub].items[0].dataSet : it; }
@@ -96,13 +179,15 @@ async function dicomHeader(src) {
     const px = ds.elements.x7fe00010;
     if (!px) return null;
     const ts = (ds.string("x00020010") || "1.2.840.10008.1.2.1").trim();
-    if (!TS_OK.includes(ts)) return { compressed: true };
+    const kind = TS_OK.includes(ts) ? null : TS_CODEC[ts];
+    if (!TS_OK.includes(ts) && !kind) return { compressed: true, ts };
     const sg = seqDs(ds, "x52009229"), rs = seqDs(sg, "x00289145"), pm = seqDs(sg, "x00289110");
     const frames = parseInt(ds.string("x00280008") || "1", 10) || 1;
     const ipps = [];
     for (let f = 0; f < frames; f++) ipps.push(frames > 1 ? nums(seqDs(ds, "x52009230", "x00209113", f), "x00200032") : nums(ds, "x00200032"));
+    const frags = kind ? await fragments(src, buf, px.dataOffset, frames) : null;
     return {
-      src, frames, ipps, pxOff: px.dataOffset,
+      src, frames, ipps, pxOff: px.dataOffset, kind, frags,
       uid: ds.string("x0020000e") || "one",
       rows: ds.uint16("x00280010"), cols: ds.uint16("x00280011"),
       bits: ds.uint16("x00280100") || 16, signed: ds.uint16("x00280103") === 1,
@@ -135,6 +220,7 @@ async function dicomVolume(metas, budget, progress) {
   let dz = Z > 1 ? Math.abs(sl[1].d - sl[0].d) : m0.thk || 1;
   if (!(dz > 1e-4)) dz = 1;
   const F = factorFor(np * Z, budget);
+  crumb("reading slices", { series: `${cols}×${rows}×${Z}`, factor: F, codec: m0.kind ? CODEC_NAME[m0.kind] : "uncompressed" });
   const ox = Math.ceil(cols / F), oy = Math.ceil(rows / F), oz = Math.ceil(Z / F), op = ox * oy;
   const vol = new Int16Array(op * oz), acc = new Float32Array(op), cnt = new Uint16Array(op);
   const xi = new Int32Array(cols); for (let i = 0; i < cols; i++) xi[i] = (i / F) | 0;
@@ -145,14 +231,24 @@ async function dicomVolume(metas, budget, progress) {
     if (kz !== cur) { flush(cur); cur = kz; }
     if (lastSrc && lastSrc !== m.src) lastSrc.drop();
     lastSrc = m.src;
-    const bytes = m.bits / 8, off = m.pxOff + f * np * bytes;
-    const raw = await m.src.read(off, off + np * bytes);
-    const p = m.bits === 8 ? new Uint8Array(raw) : m.signed ? new Int16Array(raw) : new Uint16Array(raw);
+    let raw;
+    if (m.kind) {
+      const parts = m.frags[f], tot = parts.reduce((t, q) => t + q.len, 0), enc = new Uint8Array(tot);
+      let w = 0; for (const q of parts) { enc.set(new Uint8Array(await m.src.read(q.off, q.off + q.len)), w); w += q.len; }
+      const dec = await codec(m.kind);
+      let out = dec(enc, m, np);
+      if (out.byteOffset % 2) out = out.slice();
+      raw = out.buffer.byteLength === out.byteLength ? out.buffer : out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+    } else {
+      const bytes = m.bits / 8, off = m.pxOff + f * np * bytes;
+      raw = await m.src.read(off, off + np * bytes);
+    }
+    const p = m.bits === 8 ? new Uint8Array(raw, 0, np) : m.signed ? new Int16Array(raw, 0, np) : new Uint16Array(raw, 0, np);
     for (let j = 0; j < rows; j++) {
       const row = ((j / F) | 0) * ox, base = j * cols;
       for (let i = 0; i < cols; i++) { const o = row + xi[i]; acc[o] += p[base + i] * m.slope + m.inter; cnt[o]++; }
     }
-    if (k % 16 === 15) { progress(`Reading slice ${k + 1} / ${Z}${F > 1 ? ` · ${F}× smaller` : ""}`); await tick(); }
+    if (k % 16 === 15) { const t = `Reading slice ${k + 1} / ${Z}${F > 1 ? ` · ${F}× smaller` : ""}`; progress(t); crumb(t); await tick(); }
   }
   flush(cur); lastSrc && lastSrc.drop();
   const dx = ps[1] * F, dy = ps[0] * F, dZ = dz * F, o = sl[0].ipp, h = (F - 1) / 2;
@@ -206,7 +302,7 @@ async function niftiVolume(file, budget, progress) {
     const kz = (k / F) | 0; if (kz !== cur) { flush(cur); cur = kz; }
     const p = new T[0]((await br.take(X * Y * T[1])).buffer);
     for (let j = 0; j < Y; j++) { const row = ((j / F) | 0) * ox, base = j * X; for (let i = 0; i < X; i++) { const o = row + xi[i]; acc[o] += p[base + i] * sl + si; cnt[o]++; } }
-    if (k % 16 === 15) { progress(`Reading slice ${k + 1} / ${Z} · ${F}× smaller`); await tick(); }
+    if (k % 16 === 15) { const t = `Reading slice ${k + 1} / ${Z} · ${F}× smaller`; progress(t); crumb(t); await tick(); }
   }
   flush(cur); br.cancel();
   const srow = S.map((row) => [row[0] * F, row[1] * F, row[2] * F, row[3] + ((F - 1) / 2) * (row[0] + row[1] + row[2])]);
@@ -216,14 +312,16 @@ async function niftiVolume(file, budget, progress) {
 
 /* Turns picked files (zip / dcm / nii) into one NIfTI File NiiVue can hold in memory. */
 export async function readScan(list, progress, budget = voxelBudget()) {
+  crumb("opening files", { files: list.map((f) => `${f.name} (${Math.round(f.size / 1048576)} MB)`).slice(0, 3).join(", ") + (list.length > 3 ? ` +${list.length - 3} more` : ""), budget: Math.round(budget / 1e6) + "M voxels" });
   const srcs = [];
   for (const f of list) {
     if (/\.zip$/i.test(f.name)) {
-      progress("Opening zip…");
+      progress("Opening zip…"); crumb("opening zip");
       const zr = new ZipReader(new BlobReader(f));
-      for (const e of await zr.getEntries()) if (!e.directory && !/(^|\/)(__MACOSX|\.)/.test(e.filename)) srcs.push(zipSource(e));
+      for (const e of await zr.getEntries()) if (!e.directory && !/(^|\/)(__MACOSX|\.)/.test(e.filename)) srcs.push(zipSource(e, f, budget));
     } else srcs.push(fileSource(f));
   }
+  crumb("scanning file headers", { entries: srcs.length, biggest: Math.round(Math.max(0, ...srcs.map((x) => x.size)) / 1048576) + " MB" });
   const niiSrc = srcs.find((s) => /\.nii(\.gz)?$/i.test(s.name));
   if (niiSrc) {
     const name = niiSrc.name.split("/").pop();
@@ -236,13 +334,13 @@ export async function readScan(list, progress, budget = voxelBudget()) {
   let compressed = 0, i = 0;
   for (const s of srcs) {
     const m = await dicomHeader(s); s.drop();
-    if (++i % 25 === 0) { progress(`Scanning files ${i} / ${srcs.length}`); await tick(); }
+    if (++i % 25 === 0) { progress(`Scanning files ${i} / ${srcs.length}`); crumb(`scanning headers ${i} / ${srcs.length}`); await tick(); }
     if (!m) continue;
     if (m.compressed) { compressed++; continue; }
     (series[m.uid] = series[m.uid] || []).push(m);
   }
   const best = Object.values(series).sort((a, b) => b.reduce((t, m) => t + m.frames, 0) - a.reduce((t, m) => t + m.frames, 0))[0];
-  if (!best) throw new Error(compressed ? "These DICOM files use compressed pixel data, which Pocket Slicer can't decode yet." : "No readable image files found.");
+  if (!best) throw new Error(compressed ? "These DICOM files use a compression Pocket Slicer can't decode yet (12-bit JPEG, deflate or big-endian)." : "No readable image files found.");
   const v = await dicomVolume(best, budget, progress);
   return { ...v, label: best[0].label };
 }

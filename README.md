@@ -15,11 +15,11 @@ Open the GitHub Pages link in Safari → Share → **Add to Home Screen** for a 
 | **Segment** | HU threshold, keep largest connected piece, paint / erase brush, undo, live volume in mL |
 | **Export** | Surface-nets mesh with Taubin smoothing → binary STL in millimetres |
 
-**Opens:** uncompressed DICOM (a zipped series folder, or single/multi-frame `.dcm`), NIfTI (`.nii`, `.nii.gz`), plus a built-in synthetic test phantom.
+**Opens:** DICOM — uncompressed, JPEG 2000 / HTJ2K, JPEG-LS, JPEG Lossless, baseline JPEG and RLE (a zipped series folder, or single/multi-frame `.dcm`), NIfTI (`.nii`, `.nii.gz`), plus a built-in synthetic test phantom.
 
-**Big scans:** files are read slice by slice (zip entries one at a time, NIfTI streamed, gzip included), and anything over the memory budget is averaged down 2×/3× per axis: ~32 M voxels on phones, 64 M on tablets, 192 M on desktop. The header shows "2× smaller" when that happened.
+**Big scans:** files are read slice by slice (zip entries one at a time, NIfTI streamed, gzip included), and anything over the memory budget is averaged down 2×/3× per axis: ~32 M voxels on phones, 64 M on tablets, 192 M on desktop. The header shows "2× smaller" when that happened. If iOS still kills the tab, the next launch shows where it stopped and turns on low-memory mode (budget ÷ 2.5). Decoders (`docs/codecs/`, pure JS, no WebAssembly) load only when a compressed file needs them.
 
-**Not yet:** compressed DICOM (JPEG / JPEG 2000), registration, AI segmentation, multiple segments.
+**Not yet:** 12-bit lossy JPEG, deflated or big-endian DICOM, registration, AI segmentation, multiple segments.
 
 Not a medical device. For viewing and learning only.
 

@@ -5,7 +5,7 @@ import {
   FlaskConical, X, ChevronRight, Check, Scissors, Layers, CircleOff,
 } from "lucide-react";
 import { Niivue, NVImage } from "@niivue/niivue";
-import { readScan, phantom, keepLargest, buildMesh, stl, JSZip } from "./engine.js";
+import { readScan, phantom, keepLargest, buildMesh, stl, JSZip, crumb, lastCrumb, voxelBudget } from "./engine.js";
 
 /* ============================================================
    Pocket Slicer // a simplified 3D Slicer for phones
@@ -396,6 +396,10 @@ export default function PocketSlicer() {
   const [segMsg, setSegMsg] = useState("");
   const [meshOpt, setMeshOpt] = useState({ ds: 2, sm: 4 });
   const [expMsg, setExpMsg] = useState("");
+  const [lastCrash] = useState(() => lastCrumb());
+  const [lowMem, setLowMemState] = useState(() => { try { return localStorage.getItem("pocket-slicer-lowmem") === "1" || !!lastCrash; } catch { return !!lastCrash; } });
+  const setLowMem = (v) => { setLowMemState(v); try { localStorage.setItem("pocket-slicer-lowmem", v ? "1" : "0"); } catch {} };
+  useEffect(() => { if (lastCrash) setLowMem(true); }, []);
   const tick = () => new Promise((r) => setTimeout(r, 30));
   const nv = () => nvRef.current;
 
@@ -434,7 +438,9 @@ export default function PocketSlicer() {
       for (const v of [...n.volumes]) n.removeVolume(v);
       if (n.drawBitmap) n.closeDrawing();
       rasRef.current = null;
+      crumb("building the viewer");
       const img = await NVImage.loadFromFile({ file, name: file.name });
+      crumb("sending the volume to the GPU");
       n.addVolume(img);
       const v = n.volumes[0];
       const sl = isFinite(v.hdr.scl_slope) && v.hdr.scl_slope !== 0 ? v.hdr.scl_slope : 1, si = isFinite(v.hdr.scl_inter) ? v.hdr.scl_inter : 0;
@@ -447,14 +453,15 @@ export default function PocketSlicer() {
       setWin(isHU ? { lo: -600, hi: 1400, preset: "bone" } : { lo: v.robust_min, hi: v.robust_max, preset: "auto" });
       n.createEmptyDrawing(); n.drawAddUndoBitmap();
       setSeg({ vox: 0, ml: 0 }); setSegMsg(""); setExpMsg("");
-    } catch (e) { setErr("Could not open: " + (e.message || e)); }
+      setTimeout(() => crumb(null), 1500);
+    } catch (e) { crumb(null); setErr("Could not open: " + (e.message || e)); }
     setBusy("");
   }
   async function openFiles(list) {
     if (!ready) return;
     setBusy("Reading files…"); setErr(""); await tick();
-    try { const r = await readScan(list, setBusy); await show(r.file, r.label, r.factor, r.full); }
-    catch (e) { setBusy(""); setErr(e.message || String(e)); }
+    try { const r = await readScan(list, setBusy, voxelBudget(lowMem)); await show(r.file, r.label, r.factor, r.full); }
+    catch (e) { crumb(null); setBusy(""); setErr(e.message || String(e)); }
   }
   async function loadPhantom() { if (!ready) return; setBusy("Generating test phantom…"); await tick(); await show(phantom(), "Test phantom"); }
 
@@ -674,8 +681,11 @@ export default function PocketSlicer() {
               <Row icon={FolderOpen} label="Open scan" sub="Zip a DICOM folder in Files, then pick the .zip" onClick={() => { closeSheet(); setTimeout(pickFiles, 320); }} />
               <Row icon={FlaskConical} label="Load test phantom" onClick={() => { closeSheet(); loadPhantom(); }} />
             </Group>
+            <Group title="Memory">
+              <Row icon={Layers} label="Low-memory mode" sub={`Shrinks scans to about ${Math.round(voxelBudget(true) / 1e6)} M voxels instead of ${Math.round(voxelBudget(false) / 1e6)} M`} onClick={() => setLowMem(!lowMem)} right={<span className={`w-11 h-7 rounded-full p-0.5 transition-colors ${lowMem ? "bg-[rgb(var(--ink))]" : "bg-[rgb(var(--line))]"}`}><span className={`block w-6 h-6 rounded-full bg-[rgb(var(--bg))] shadow transition-transform ${lowMem ? "translate-x-4" : ""}`} /></span>} />
+            </Group>
             <div className="mt-4 text-[13px] leading-relaxed text-[rgb(var(--ink3))] space-y-2 sel">
-              <p>Reads uncompressed DICOM, single files or a whole series, plus NIfTI (.nii, .nii.gz). Compressed DICOM (JPEG / JPEG 2000) isn't supported yet.</p>
+              <p>Reads DICOM (single files or a whole series, uncompressed, JPEG 2000, JPEG-LS, JPEG Lossless, baseline JPEG and RLE) plus NIfTI (.nii, .nii.gz). Big scans are shrunk to fit memory.</p>
               <p>Everything runs on this device. Nothing is uploaded.</p>
               <p>For viewing and learning only. Not a medical device and not for diagnosis.</p>
             </div>
@@ -740,6 +750,14 @@ export default function PocketSlicer() {
                     <button onClick={loadPhantom} disabled={!ready} className="min-h-[44px] px-4 rounded-xl border border-white/20 text-white text-sm inline-flex items-center gap-2 active:scale-95 transition-transform disabled:opacity-40"><FlaskConical size={16} />Test phantom</button>
                   </div>
                   {err && <p className="text-[13px] text-[#f87171] max-w-[34ch] mx-auto">{err}</p>}
+                  {lastCrash && !err && (
+                    <div className="sel mx-auto max-w-[36ch] rounded-2xl border border-white/15 bg-white/5 px-3 py-2.5 text-left text-[12px] leading-relaxed text-white/75">
+                      <div className="font-semibold text-white">Last time the app closed while {lastCrash.stage}.</div>
+                      {lastCrash.files && <div className="font-mono text-[11px] break-all">{lastCrash.files}</div>}
+                      {(lastCrash.series || lastCrash.codec) && <div className="font-mono text-[11px]">{[lastCrash.series, lastCrash.codec, lastCrash.factor > 1 && `${lastCrash.factor}× smaller`, lastCrash.entries && `${lastCrash.entries} files, biggest ${lastCrash.biggest}`, lastCrash.budget].filter(Boolean).join(" · ")}</div>}
+                      <div className="mt-1">Low-memory mode is on now. Try again.</div>
+                    </div>
+                  )}
                 </div>
               )}
               {scan && err && <div className="absolute left-3 right-3 top-9 rounded-xl bg-black/75 text-[#f87171] text-[13px] px-3 py-2">{err}</div>}
