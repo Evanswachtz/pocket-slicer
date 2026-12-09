@@ -25,10 +25,10 @@ Not a medical device. For viewing and learning only.
 
 ```bash
 npm install
-npm run build   # tailwind + esbuild, then inline into dist/index.html
+npm run build   # tailwind + esbuild, then inline into docs/index.html
 ```
 
-`dist/` is the ready-to-host app (`index.html`, `version.json`, `manifest.json`, icons). Each build bumps the version so an installed copy reloads itself.
+`docs/` is the ready-to-host app (GitHub Pages serves it: Settings → Pages → Deploy from a branch → `main` / `/docs`) (`index.html`, `version.json`, `manifest.json`, icons). Each build bumps the version so an installed copy reloads itself.
 
 ## Code map
 
@@ -37,6 +37,6 @@ npm run build   # tailwind + esbuild, then inline into dist/index.html
 | `src/App.jsx` | Shell from My Bimax (theme, motion, `calcMode()`, Duo segments, tab bars, menu, sheet) + the four tool tabs and the NiiVue viewer |
 | `src/engine.js` | DICOM → NIfTI, test phantom, largest-component filter, surface-nets mesher, STL writer |
 | `scripts/template.html` | Page shell with home-screen meta and the auto-updater |
-| `scripts/inline.py` | Inlines the built CSS/JS into `dist/index.html`, bumps the version, copies `public/` |
+| `scripts/inline.py` | Inlines the built CSS/JS into `docs/index.html`, bumps the version, copies `public/` |
 
 Built on [NiiVue](https://github.com/niivue/niivue) (WebGL2 volume rendering), [dicom-parser](https://github.com/cornerstonejs/dicomParser) and [JSZip](https://stuk.github.io/jszip/).
